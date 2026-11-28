@@ -444,6 +444,81 @@ async fn thread_report_deferred_during_async_tool_wait() {
         .await;
 }
 
+/// Non-associative subscription events spawn a child immediately while the
+/// subscribing thread waits for an async tool result.
+#[tokio::test(flavor = "current_thread")]
+async fn threaded_subscription_event_spawns_during_async_tool_wait() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use crate::message::InfinityMessage;
+            use crate::traits::ConversationStore;
+
+            let (running, mut rx, mut ctrl, conv) = start_system(vec![Box::new(AsyncTool)], None);
+
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "do async")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-async", "async_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            let (mut event, event_id) =
+                subscription_event_input("t1", "tc-async", "threaded event");
+            let Some(SyntheticKind::Tagged(TaggedSyntheticKind::SubscriptionEvent {
+                associative,
+                ..
+            })) = event.synthetic.as_mut()
+            else {
+                panic!("expected a tagged subscription event");
+            };
+            *associative = false;
+            running.send(event, &event_id).await;
+
+            let child_req = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&child_req)
+                    .iter()
+                    .any(|text| text.contains("threaded event")),
+                "the event child should start before the parent's tool result"
+            );
+
+            let (parent_history, _, _) = conv
+                .load_history_with_ancestors(ThreadId::from_ref("t1"))
+                .await
+                .expect("load parent history");
+            assert!(
+                matches!(
+                    parent_history.last(),
+                    Some(InfinityMessage::ToolCall { call, .. }) if call.id == "tc-async"
+                ),
+                "the parent's pending tool call should remain unanswered"
+            );
+
+            ctrl.send_text("event processed");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            running
+                .send(tool_result_input("t1", "tc-async", "tool done").0, "res-1")
+                .await;
+            let parent_req = ctrl.next_request().await;
+            let parent_results = tool_result_texts(&parent_req);
+            assert!(parent_results.iter().any(|text| text.contains("tool done")));
+            assert!(
+                !parent_results
+                    .iter()
+                    .any(|text| text.contains("threaded event")),
+                "the threaded event should not be injected into the parent's history"
+            );
+            ctrl.send_text("parent resumed");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+        })
+        .await;
+}
+
 /// Shutting the system down while a completion is in flight interrupts the
 /// completion (stripping trailing reasoning) and waits for every thread
 /// driver to flush pending history items before the router task returns.

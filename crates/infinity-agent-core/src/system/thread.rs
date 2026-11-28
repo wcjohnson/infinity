@@ -12,7 +12,7 @@ use infinity_provider_protocol::{ToolDefinition, Usage};
 use tokio::sync::oneshot;
 
 use crate::event_processor::{self, CompletionAction, CompletionEvent, HistoryManager};
-use crate::message::{InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind};
+use crate::message::{InputMessage, InputMessageContent};
 use crate::tools::{Tool, ToolContext};
 use crate::traits::{ConversationStore, InputSender, StateStore};
 use rap_client::http::HttpClient;
@@ -58,19 +58,12 @@ pub fn is_user_text_input(msg: &InputMessage) -> bool {
 }
 
 /// Whether this input is a synthetic event that can be deferred while the
-/// thread waits on a pending tool call (subscription events, thread reports,
-/// parent messages).
+/// thread waits on a pending tool call (associative subscription events,
+/// thread reports, parent messages).
 pub fn is_deferrable_synthetic_event(msg: &InputMessage) -> bool {
-    msg.synthetic.as_ref().is_some_and(|s| {
-        matches!(
-            s,
-            SyntheticKind::Tagged(
-                TaggedSyntheticKind::SubscriptionEvent { .. }
-                    | TaggedSyntheticKind::ThreadReport { .. }
-                    | TaggedSyntheticKind::ParentMessage { .. }
-            ) | SyntheticKind::SubscriptionEvent(_)
-        )
-    })
+    msg.synthetic
+        .as_ref()
+        .is_some_and(|s| s.is_associative() || s.is_thread_report() || s.is_parent_message())
 }
 
 /// A thread's resolved configuration: [`ThreadConfig`] tools plus the
