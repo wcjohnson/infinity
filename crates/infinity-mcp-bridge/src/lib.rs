@@ -328,16 +328,36 @@ impl McpClient {
             .await
     }
 
-    /// List the server's tools as text suitable for a model and optional display segments.
-    async fn list_tools(&self) -> Result<(String, Option<Vec<DisplaySegment>>), BoxError> {
+    /// Fetch the raw `tools` array from `tools/list`.
+    async fn list_tools_raw(&self) -> Result<Vec<serde_json::Value>, BoxError> {
         let result = self
             .request("tools/list", Some(serde_json::json!({})))
             .await?;
-        let tools = result
+        Ok(result
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default())
+    }
+
+    /// List the server's tools as structured definitions.
+    ///
+    /// Fails if any entry lacks a string `name` or has fields of the wrong type.
+    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, BoxError> {
+        self.list_tools_raw()
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                serde_json::from_value(tool)
+                    .map_err(|error| format!("invalid tool entry {index}: {error}").into())
+            })
+            .collect()
+    }
+
+    /// List the server's tools as text suitable for a model and optional display segments.
+    async fn list_tools_text(&self) -> Result<(String, Option<Vec<DisplaySegment>>), BoxError> {
+        let tools = self.list_tools_raw().await?;
         if tools.is_empty() {
             return Ok(("No tools available from this MCP server.".to_owned(), None));
         }
@@ -542,6 +562,31 @@ pub struct McpToolDefinition {
     pub display_script: Option<String>,
 }
 
+/// One tool advertised by an MCP server's `tools/list`.
+///
+/// Fields the server omits are `None`; unrecognized fields are ignored.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolInfo {
+    /// The server's name for the tool, used with `tools/call`.
+    pub name: String,
+    /// Optional human-readable title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema for the tool's arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    /// JSON Schema for the tool's structured result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    /// Behavior hints (`readOnlyHint`, `destructiveHint`, ...), as sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
+}
+
 impl From<McpToolDefinition> for rap_protocol::ToolDef {
     fn from(definition: McpToolDefinition) -> Self {
         Self {
@@ -604,7 +649,7 @@ impl McpClient {
         arguments: &serde_json::Value,
     ) -> (String, Option<Vec<DisplaySegment>>) {
         let result = match McpOperation::parse(tool_name) {
-            Some(McpOperation::ListTools) => self.list_tools().await,
+            Some(McpOperation::ListTools) => self.list_tools_text().await,
             Some(McpOperation::InvokeTool) => {
                 let target = arguments
                     .get("tool_name")
@@ -741,7 +786,7 @@ mod tests {
         let (client, requests, factory_calls) = test_client();
         assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
 
-        let (tools, display) = client.list_tools().await.expect("list MCP tools");
+        let (tools, display) = client.list_tools_text().await.expect("list MCP tools");
         assert!(tools.contains("**echo**"));
         assert!(matches!(
             display.as_deref(),
@@ -793,5 +838,88 @@ mod tests {
             2,
             "unknown operation must not hit the server"
         );
+    }
+
+    struct FixedListTransport {
+        tools: serde_json::Value,
+    }
+
+    #[async_trait]
+    impl McpTransport for FixedListTransport {
+        async fn request(
+            &mut self,
+            method: &str,
+            _params: Option<serde_json::Value>,
+        ) -> Result<serde_json::Value, BoxError> {
+            assert_eq!(method, "tools/list");
+            Ok(serde_json::json!({ "tools": self.tools.clone() }))
+        }
+    }
+
+    fn fixed_list_client(tools: serde_json::Value) -> McpClient {
+        McpClient::new(
+            "fixed",
+            Arc::new(move || {
+                let tools = tools.clone();
+                Box::pin(async move {
+                    Ok(Box::new(FixedListTransport { tools }) as Box<dyn McpTransport>)
+                })
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn list_tools_returns_structured_definitions() {
+        let client = fixed_list_client(serde_json::json!([
+            {
+                "name": "echo",
+                "title": "Echo",
+                "description": "Echo input",
+                "inputSchema": {"type": "object"},
+                "outputSchema": {"type": "object"},
+                "annotations": {"readOnlyHint": true},
+                "_meta": {"ignored": true}
+            },
+            {"name": "bare"}
+        ]));
+
+        let tools = client.list_tools().await.expect("list MCP tools");
+        assert_eq!(
+            tools,
+            vec![
+                McpToolInfo {
+                    name: "echo".to_owned(),
+                    title: Some("Echo".to_owned()),
+                    description: Some("Echo input".to_owned()),
+                    input_schema: Some(serde_json::json!({"type": "object"})),
+                    output_schema: Some(serde_json::json!({"type": "object"})),
+                    annotations: Some(serde_json::json!({"readOnlyHint": true})),
+                },
+                McpToolInfo {
+                    name: "bare".to_owned(),
+                    title: None,
+                    description: None,
+                    input_schema: None,
+                    output_schema: None,
+                    annotations: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_tools_rejects_malformed_entries() {
+        let client = fixed_list_client(serde_json::json!([
+            {"name": "ok"},
+            {"description": "no name"}
+        ]));
+        let error = client.list_tools().await.expect_err("missing name");
+        assert!(error.to_string().starts_with("invalid tool entry 1:"));
+
+        // The model-facing listing keeps its lenient formatting.
+        let (text, _) = client
+            .dispatch("fixed_list_tools", &serde_json::json!({}))
+            .await;
+        assert!(text.contains("**?**\nno name\n"));
     }
 }
