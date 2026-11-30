@@ -27,6 +27,7 @@ tracing = { workspace = true }
 rhai = { workspace = true }
 
 [dev-dependencies]
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 insta = { version = "1", features = ["json", "redactions"] }
 libc = "0.2"
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0", features = ["mock"] }
