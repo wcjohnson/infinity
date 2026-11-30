@@ -4,6 +4,10 @@ use infinity_provider_protocol::message::{
 use rap_protocol::{ChoiceId, ProviderCallId, ThreadId, ToolCallId};
 use serde::{Deserialize, Serialize};
 
+mod binary;
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(untagged)]
 pub enum InputMessageContent {
@@ -178,27 +182,24 @@ impl InputMessage {
 /// Each variant stores the type-specific content struct directly rather than
 /// a full [`Message`]. Use [`into_messages`](Self::into_messages) to
 /// reconstruct the `Message`s for LLM calls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind")]
+///
+/// Human-readable formats retain the original JSON representation. Binary
+/// formats use variant discriminants and retain every optional field; arbitrary
+/// JSON tool arguments are carried as JSON strings within the binary payload.
+#[derive(Debug, Clone)]
 pub enum InfinityMessage {
     /// Plain user text message.
-    #[serde(rename = "user")]
     User { content: UserContent },
     /// Assistant text or reasoning message.
-    #[serde(rename = "assistant")]
     Assistant { content: AssistantContent },
     /// Assistant tool call with optional pretty-printed display string.
-    #[serde(rename = "tool_call")]
     ToolCall {
         call: ToolCall,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         display_as: Option<String>,
     },
     /// User tool result with optional display segments for the UI.
-    #[serde(rename = "tool_result")]
     ToolResult {
         result: ToolResult,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         display_segments: Option<Vec<rap_protocol::DisplaySegment>>,
     },
     /// Synthetic subscription event injected into history. The display name is
@@ -208,21 +209,68 @@ pub enum InfinityMessage {
     /// size of every `InfinityMessage` (histories store many of these enums
     /// inline). `Box` is transparent to serde, so the wire format is
     /// unchanged.
-    #[serde(rename = "subscription_event")]
     SubscriptionEvent {
         result: Box<ToolResult>,
         /// The tool_call_id of the original subscription tool call.
         tool_call_id: ToolCallId,
         /// Set when this is a thread report (used to build the display name).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         child_thread_id: Option<ThreadId>,
         /// The synthetic `receive_event__injected` tool call. When present,
         /// `into_messages` emits both the tool call and the tool result for
         /// the LLM, but replay only emits the subscription display event.
         /// `None` for backward-compat with old serialized histories.
+        invocation: Option<Box<ToolCall>>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "InfinityMessage", tag = "kind")]
+enum JsonInfinityMessage {
+    #[serde(rename = "user")]
+    User { content: UserContent },
+    #[serde(rename = "assistant")]
+    Assistant { content: AssistantContent },
+    #[serde(rename = "tool_call")]
+    ToolCall {
+        call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_as: Option<String>,
+    },
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_segments: Option<Vec<rap_protocol::DisplaySegment>>,
+    },
+    #[serde(rename = "subscription_event")]
+    SubscriptionEvent {
+        result: Box<ToolResult>,
+        tool_call_id: ToolCallId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation: Option<Box<ToolCall>>,
     },
+}
+
+impl Serialize for InfinityMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            JsonInfinityMessage::serialize(self, serializer)
+        } else {
+            binary::BinaryInfinityMessage::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for InfinityMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            JsonInfinityMessage::deserialize(deserializer)
+        } else {
+            binary::BinaryInfinityMessage::deserialize(deserializer)
+        }
+    }
 }
 
 impl InfinityMessage {
